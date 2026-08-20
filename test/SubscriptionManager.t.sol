@@ -396,4 +396,207 @@ contract SubscriptionManagerTest is Test {
         // core safety: subscriber never debited more than AMOUNT in one period
         assertEq(token.balanceOf(subscriber), 1_000_000e18 - AMOUNT);
     }
+
+    // ------------------------------------------------- dormant-sub catch-up
+
+    /// @dev A subscription untouched for many periods is charged EXACTLY once per
+    ///      elapsed period (immediate first charge + one per period boundary),
+    ///      never more and never early. After the dormant span is caught up, the
+    ///      next call reverts as not-yet-due. Boundaries over [T0, T0+5*PERIOD]
+    ///      are T0, T0+PERIOD, ... T0+5*PERIOD => 6 chargeable boundaries.
+    function test_dormant_catchUp_exactPerPeriod_neverMore() public {
+        (, uint256 subId) = _sub();
+        vm.warp(T0 + 5 * PERIOD);
+
+        uint256 n;
+        while (mgr.isChargeable(subId)) {
+            vm.prank(keeper);
+            mgr.charge(subId);
+            n++;
+            require(n <= 10, "runaway"); // guard: must terminate, never drain
+        }
+
+        assertEq(n, 6); // 1 immediate + 5 period boundaries
+        assertEq(token.balanceOf(subscriber), 1_000_000e18 - 6 * AMOUNT); // exactly 6*amount
+        assertEq(token.balanceOf(merchant), 6 * (AMOUNT - _expectedFee(AMOUNT)));
+        assertEq(token.balanceOf(feeRecipient), 6 * _expectedFee(AMOUNT));
+        assertEq(mgr.getSubscription(subId).nextChargeTime, T0 + 6 * PERIOD);
+
+        // fully caught up: next call is not due (never charged ahead of time)
+        vm.expectRevert(abi.encodeWithSelector(SubscriptionManager.NotDue.selector, subId, T0 + 6 * PERIOD));
+        mgr.charge(subId);
+    }
+
+    // ------------------------------------------------------- spending cap
+
+    function test_cap_stopsAtLifetimeMax_despiteUnlimitedAllowance() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 subId = mgr.subscribeWithOptions(planId, 3 * AMOUNT, false); // cap = 3 charges
+
+        assertEq(mgr.remainingBudget(subId), 3 * AMOUNT);
+
+        // three charges succeed, one per period
+        for (uint256 i = 0; i < 3; i++) {
+            vm.warp(T0 + i * PERIOD);
+            assertTrue(mgr.isChargeable(subId));
+            vm.prank(keeper);
+            mgr.charge(subId);
+        }
+        assertEq(mgr.remainingBudget(subId), 0);
+        assertEq(token.balanceOf(subscriber), 1_000_000e18 - 3 * AMOUNT);
+
+        // fourth is due by time but blocked by the cap (allowance is unlimited)
+        vm.warp(T0 + 3 * PERIOD);
+        assertFalse(mgr.isChargeable(subId));
+        assertEq(mgr.dueAmount(subId), 0);
+        vm.prank(keeper);
+        vm.expectRevert(abi.encodeWithSelector(SubscriptionManager.SpendingCapExceeded.selector, subId));
+        mgr.charge(subId);
+
+        assertEq(token.balanceOf(subscriber), 1_000_000e18 - 3 * AMOUNT); // never over cap
+    }
+
+    function test_cap_belowAmount_reverts() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        vm.expectRevert(abi.encodeWithSelector(SubscriptionManager.CapBelowAmount.selector, AMOUNT - 1, AMOUNT));
+        mgr.subscribeWithOptions(planId, AMOUNT - 1, false);
+    }
+
+    function test_cap_zeroMeansUncapped() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 subId = mgr.subscribeWithOptions(planId, 0, false);
+        assertEq(mgr.remainingBudget(subId), type(uint256).max);
+        vm.prank(keeper);
+        mgr.charge(subId);
+        assertEq(mgr.remainingBudget(subId), type(uint256).max);
+    }
+
+    function test_cap_failedChargeDoesNotConsumeBudget() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 subId = mgr.subscribeWithOptions(planId, 2 * AMOUNT, false);
+
+        // starve allowance so the charge reverts
+        vm.prank(subscriber);
+        token.approve(address(mgr), AMOUNT - 1);
+        vm.prank(keeper);
+        vm.expectRevert();
+        mgr.charge(subId);
+
+        // budget untouched -> retry after top-up still leaves full 2 charges
+        assertEq(mgr.remainingBudget(subId), 2 * AMOUNT);
+        vm.prank(subscriber);
+        token.approve(address(mgr), type(uint256).max);
+        vm.prank(keeper);
+        mgr.charge(subId);
+        assertEq(mgr.remainingBudget(subId), AMOUNT);
+    }
+
+    // -------------------------------------------------------- free trial
+
+    function test_trial_firstChargeDelayedOnePeriod() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 subId = mgr.subscribeWithOptions(planId, 0, true); // free trial
+
+        assertEq(mgr.getSubscription(subId).nextChargeTime, T0 + PERIOD);
+        assertEq(mgr.nextCharge(subId), T0 + PERIOD);
+        assertFalse(mgr.isChargeable(subId)); // not billed today
+
+        vm.expectRevert(abi.encodeWithSelector(SubscriptionManager.NotDue.selector, subId, T0 + PERIOD));
+        mgr.charge(subId);
+
+        // becomes chargeable exactly one period later
+        vm.warp(T0 + PERIOD);
+        assertTrue(mgr.isChargeable(subId));
+        vm.prank(keeper);
+        mgr.charge(subId);
+        assertEq(token.balanceOf(merchant), AMOUNT - _expectedFee(AMOUNT));
+        assertEq(mgr.getSubscription(subId).nextChargeTime, T0 + 2 * PERIOD);
+    }
+
+    // -------------------------------------------------------- chargeBatch
+
+    function test_chargeBatch_chargesDueSkipsRest_returnsCount() public {
+        // three subs: sub1 due, sub2 canceled, sub3 not-due (free trial)
+        uint256 planId = _plan();
+        vm.startPrank(subscriber);
+        uint256 s1 = mgr.subscribe(planId);
+        uint256 s2 = mgr.subscribe(planId);
+        uint256 s3 = mgr.subscribeWithOptions(planId, 0, true); // trial => not due now
+        mgr.cancel(s2);
+        vm.stopPrank();
+
+        uint256[] memory ids = new uint256[](4);
+        ids[0] = s1;
+        ids[1] = s2; // canceled -> skipped
+        ids[2] = s3; // not due -> skipped
+        ids[3] = 999; // unknown -> skipped
+
+        vm.prank(keeper); // permissionless
+        uint256 charged = mgr.chargeBatch(ids);
+
+        assertEq(charged, 1); // only s1
+        assertEq(token.balanceOf(subscriber), 1_000_000e18 - AMOUNT);
+        assertEq(mgr.getSubscription(s1).nextChargeTime, T0 + PERIOD);
+    }
+
+    function test_chargeBatch_multipleDue_allCharged() public {
+        uint256 planId = _plan();
+        vm.startPrank(subscriber);
+        uint256 s1 = mgr.subscribe(planId);
+        uint256 s2 = mgr.subscribe(planId);
+        vm.stopPrank();
+
+        uint256[] memory ids = new uint256[](2);
+        ids[0] = s1;
+        ids[1] = s2;
+        vm.prank(keeper);
+        uint256 charged = mgr.chargeBatch(ids);
+        assertEq(charged, 2);
+        assertEq(token.balanceOf(subscriber), 1_000_000e18 - 2 * AMOUNT);
+    }
+
+    function test_chargeBatch_oneUnderfundedSkipped_othersStillCharged() public {
+        // second subscriber only funds one charge; batch must not revert wholesale
+        address poor = makeAddr("poor");
+        token.mint(poor, AMOUNT - 1);
+        vm.prank(poor);
+        token.approve(address(mgr), type(uint256).max);
+
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 s1 = mgr.subscribe(planId);
+        vm.prank(poor);
+        uint256 s2 = mgr.subscribe(planId); // underfunded
+
+        uint256[] memory ids = new uint256[](2);
+        ids[0] = s2; // will fail on balance
+        ids[1] = s1; // succeeds
+        vm.prank(keeper);
+        uint256 charged = mgr.chargeBatch(ids);
+
+        assertEq(charged, 1);
+        assertEq(token.balanceOf(merchant), AMOUNT - _expectedFee(AMOUNT));
+        // failed one left completely unchanged (retry-safe)
+        assertEq(mgr.getSubscription(s2).nextChargeTime, T0);
+        assertTrue(mgr.isChargeable(s2));
+    }
+
+    // -------------------------------------------------------------- views
+
+    function test_views_nextChargeAndRemainingBudget() public {
+        uint256 planId = _plan();
+        vm.prank(subscriber);
+        uint256 subId = mgr.subscribeWithOptions(planId, 5 * AMOUNT, false);
+        assertEq(mgr.nextCharge(subId), T0);
+        assertEq(mgr.remainingBudget(subId), 5 * AMOUNT);
+        vm.prank(keeper);
+        mgr.charge(subId);
+        assertEq(mgr.nextCharge(subId), T0 + PERIOD);
+        assertEq(mgr.remainingBudget(subId), 4 * AMOUNT);
+    }
 }

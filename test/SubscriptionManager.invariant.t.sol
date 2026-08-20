@@ -51,8 +51,12 @@ contract Handler is Test {
     function subscribe(uint256 planId, uint256 actorSeed) external {
         planId = (planId % mgr.planCount()) + 1;
         address a = _actor(actorSeed);
+        // Mix in capped / trial subscriptions so the invariants also cover the
+        // spending-cap and delayed-first-charge paths.
+        uint256 maxTotal = (actorSeed % 3 == 0) ? AMOUNT * (1 + (actorSeed % 4)) : 0;
+        bool delay = (actorSeed % 5 == 0);
         vm.prank(a);
-        try mgr.subscribe(planId) returns (uint256 subId) {
+        try mgr.subscribeWithOptions(planId, maxTotal, delay) returns (uint256 subId) {
             subIds.push(subId);
             lastNext[subId] = mgr.getSubscription(subId).nextChargeTime;
         } catch {}
@@ -160,6 +164,25 @@ contract SubscriptionManagerInvariant is StdInvariant, Test {
             // firstDue was the subscribe timestamp; monotonicOk already asserts
             // the exact +PERIOD steps, so here we just bound-check no early charge.
             assertGe(s.nextChargeTime, handler.chargesOf(subId) * handler.PERIOD());
+        }
+    }
+
+    /// @notice Spending cap is never breached: a capped subscription's cumulative
+    ///         nominal spend never exceeds its `maxTotal`, and `remainingBudget`
+    ///         stays consistent with it.
+    function invariant_capNeverBreached() public view {
+        uint256 n = handler.subCount();
+        for (uint256 i = 0; i < n; i++) {
+            uint256 subId = handler.subAt(i);
+            SubscriptionManager.Subscription memory s = mgr.getSubscription(subId);
+            if (s.maxTotal == 0) {
+                assertEq(mgr.remainingBudget(subId), type(uint256).max);
+            } else {
+                assertLe(s.spentTotal, s.maxTotal);
+                assertEq(mgr.remainingBudget(subId), s.maxTotal - s.spentTotal);
+                // spend is exactly charges * amount for capped subs too
+                assertEq(s.spentTotal, handler.chargesOf(subId) * handler.AMOUNT());
+            }
         }
     }
 }

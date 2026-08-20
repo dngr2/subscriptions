@@ -69,6 +69,49 @@ fee-on-transfer token, permissionless charging by a random third party, and a
 stateful invariant (conservation of funds, monotonic per-period advance, never
 charged before due) over a fuzzing handler.
 
+## Deep dive (v2): hardening + spending cap, free trial, chargeBatch
+
+A second security + optimization pass audited the money paths line by line and
+added three subscriber-protective features, all fully tested.
+
+**Security review — no exploitable bug found.** The two highest-risk behaviors
+were verified correct:
+
+- **Dormant-sub catch-up.** A subscription left uncharged for many periods is
+  billed *exactly* once per elapsed period (the immediate first charge plus one
+  per period boundary), each pulling exactly `amount`, never more and never
+  ahead of time. Each `charge` advances `nextChargeTime` by exactly one `period`
+  and reverts once caught up. It can never be drained beyond what is owed.
+- **Per-period over-charge bound.** No batch/loop can collect more than one
+  `amount` per elapsed period; the due-check gates every call.
+
+Fund conservation under fee-on-transfer tokens, clean revert-and-retry on
+insufficient allowance/balance (no state change), permissionless-charge safety
+(funds only move subscriber -> merchant/feeRecipient), reentrancy (`nonReentrant`
++ CEI), and cancel/plan gating were all re-confirmed sound.
+
+**New features (opt-in, backward-compatible):**
+
+- **Lifetime spending cap.** `subscribeWithOptions(planId, maxTotal, ...)` caps
+  the total that can ever be pulled, independent of the ERC20 allowance — a hard
+  ceiling even under an unlimited `approve`. Charges past the cap revert
+  (`SpendingCapExceeded`); `remainingBudget(subId)` reports what's left.
+- **Free trial / delayed first charge.** `subscribeWithOptions(planId, _, true)`
+  defers the first charge by one `period` instead of billing on signup.
+- **`chargeBatch(subIds[])`.** Permissionless keeper batch; each id is settled
+  through the same guarded `charge` path, and any individual failure (not due,
+  canceled, cap reached, underfunded) is skipped without reverting the batch.
+  Returns the number charged.
+- **Views:** `nextCharge(subId)`, `remainingBudget(subId)`; `isChargeable` and
+  `dueAmount` now also reflect the cap.
+
+Plain `subscribe(planId)` is unchanged (uncapped, first-charge-now). Tests cover
+dormant catch-up, the over-charge bound, the cap (incl. retry-safety), the
+trial, and batch behavior; the invariant suite gained a cap-never-breached
+invariant and now fuzzes capped/trial subs. Mutating the period-advance or the
+due-check makes tests fail. Hot-path `charge` gas is essentially flat for the
+uncapped case (+~100 gas for the cap branch, offset by cached storage reads).
+
 ## License
 
 MIT

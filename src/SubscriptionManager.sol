@@ -47,6 +47,8 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
         uint256 planId;
         address subscriber; // account funds are pulled from
         uint256 nextChargeTime; // earliest timestamp the next charge is due
+        uint256 maxTotal; // subscriber spending cap over the sub's life; 0 => uncapped
+        uint256 spentTotal; // cumulative nominal amount pulled (only tracked when capped)
         bool active; // false => canceled, no further charges
     }
 
@@ -78,6 +80,7 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
     event Subscribed(
         uint256 indexed subId, uint256 indexed planId, address indexed subscriber, uint256 firstChargeTime
     );
+    event SubscribedWithCap(uint256 indexed subId, uint256 maxTotal, bool delayFirstCharge);
     event Charged(
         uint256 indexed subId,
         address indexed caller,
@@ -103,6 +106,8 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
     error SubscriptionInactive(uint256 subId);
     error NotDue(uint256 subId, uint256 nextChargeTime);
     error NotAuthorized();
+    error CapBelowAmount(uint256 maxTotal, uint256 amount);
+    error SpendingCapExceeded(uint256 subId);
 
     // --------------------------------------------------------------------- //
     //                             Construction                              //
@@ -163,14 +168,47 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
     ///         for charges to succeed (pull model — no funds move on subscribe).
     /// @return subId Id of the new subscription.
     function subscribe(uint256 planId) external returns (uint256 subId) {
+        return _subscribe(planId, 0, false);
+    }
+
+    /// @notice Subscribe with subscriber-protective options.
+    /// @param planId           Plan to subscribe to.
+    /// @param maxTotal         Lifetime spending cap for this subscription: the
+    ///                         sum of nominal `amount`s pulled can never exceed
+    ///                         this, even if the subscriber left an unlimited
+    ///                         ERC20 allowance. `0` means uncapped. Must be `0`
+    ///                         or `>= plan.amount` (else the sub could never be
+    ///                         charged).
+    /// @param delayFirstCharge When true, the first charge is deferred by one
+    ///                         `period` (free-trial / not-billed-today), instead
+    ///                         of the default first-charge-now.
+    /// @return subId Id of the new subscription.
+    function subscribeWithOptions(uint256 planId, uint256 maxTotal, bool delayFirstCharge)
+        external
+        returns (uint256 subId)
+    {
+        return _subscribe(planId, maxTotal, delayFirstCharge);
+    }
+
+    function _subscribe(uint256 planId, uint256 maxTotal, bool delayFirstCharge) internal returns (uint256 subId) {
         Plan storage plan = _plans[planId];
         if (!plan.active) revert PlanInactive(planId);
+        if (maxTotal != 0 && maxTotal < plan.amount) revert CapBelowAmount(maxTotal, plan.amount);
+
+        uint256 firstChargeTime = delayFirstCharge ? block.timestamp + plan.period : block.timestamp;
 
         subId = ++subCount;
-        _subs[subId] =
-            Subscription({planId: planId, subscriber: msg.sender, nextChargeTime: block.timestamp, active: true});
+        _subs[subId] = Subscription({
+            planId: planId,
+            subscriber: msg.sender,
+            nextChargeTime: firstChargeTime,
+            maxTotal: maxTotal,
+            spentTotal: 0,
+            active: true
+        });
 
-        emit Subscribed(subId, planId, msg.sender, block.timestamp);
+        emit Subscribed(subId, planId, msg.sender, firstChargeTime);
+        if (maxTotal != 0 || delayFirstCharge) emit SubscribedWithCap(subId, maxTotal, delayFirstCharge);
     }
 
     /// @notice Cancel a subscription; no further charges are possible.
@@ -204,28 +242,59 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
     ///         (keeper) receives nothing and cannot redirect funds.
     function charge(uint256 subId) external nonReentrant {
         Subscription storage sub = _subs[subId];
-        if (sub.subscriber == address(0)) revert UnknownSubscription(subId);
+        address subscriber = sub.subscriber;
+        if (subscriber == address(0)) revert UnknownSubscription(subId);
         if (!sub.active) revert SubscriptionInactive(subId);
         if (block.timestamp < sub.nextChargeTime) revert NotDue(subId, sub.nextChargeTime);
 
         Plan storage plan = _plans[sub.planId];
         uint256 amount = plan.amount;
+
+        // Effects: enforce the lifetime cap and advance by exactly one period,
+        // both before any external call. A revert in the pulls below unwinds
+        // these, leaving state unchanged (retry-safe).
+        uint256 maxTotal = sub.maxTotal;
+        if (maxTotal != 0) {
+            uint256 spent = sub.spentTotal + amount;
+            if (spent > maxTotal) revert SpendingCapExceeded(subId);
+            sub.spentTotal = spent;
+        }
+
+        uint256 nextTime = sub.nextChargeTime + plan.period;
+        sub.nextChargeTime = nextTime;
+
         uint256 fee = (amount * feeBps) / BPS_DENOMINATOR;
         uint256 merchantAmount = amount - fee;
 
-        // Effects: advance by exactly one period before any external call.
-        // A revert in the pulls below unwinds this, leaving state unchanged.
-        sub.nextChargeTime += plan.period;
-
         // Interactions: pull straight from the subscriber to each recipient.
         IERC20 token = IERC20(plan.token);
-        address subscriber = sub.subscriber;
         if (fee > 0) {
             token.safeTransferFrom(subscriber, feeRecipient, fee);
         }
         token.safeTransferFrom(subscriber, plan.merchant, merchantAmount);
 
-        emit Charged(subId, msg.sender, amount, fee, merchantAmount, sub.nextChargeTime);
+        emit Charged(subId, msg.sender, amount, fee, merchantAmount, nextTime);
+    }
+
+    /// @notice Charge many subscriptions in one transaction. PERMISSIONLESS.
+    /// @dev    Each id is settled through the same guarded `charge` path via an
+    ///         external self-call wrapped in try/catch, so any individual failure
+    ///         (not due yet, canceled, cap reached, insufficient funds) is
+    ///         skipped without reverting the batch or affecting the others. Each
+    ///         inner `charge` keeps its own `nonReentrant` protection.
+    /// @return charged Number of subscriptions successfully charged.
+    function chargeBatch(uint256[] calldata subIds) external returns (uint256 charged) {
+        uint256 len = subIds.length;
+        for (uint256 i; i < len;) {
+            try this.charge(subIds[i]) {
+                unchecked {
+                    ++charged;
+                }
+            } catch {}
+            unchecked {
+                ++i;
+            }
+        }
     }
 
     // --------------------------------------------------------------------- //
@@ -250,18 +319,40 @@ contract SubscriptionManager is ReentrancyGuard, Ownable {
     //                                Views                                  //
     // --------------------------------------------------------------------- //
 
-    /// @notice Whether `subId` is active and currently due for a charge.
+    /// @notice Whether `subId` is active, currently due, and within its cap.
     function isChargeable(uint256 subId) external view returns (bool) {
         Subscription storage sub = _subs[subId];
-        return sub.active && block.timestamp >= sub.nextChargeTime;
+        if (!sub.active || block.timestamp < sub.nextChargeTime) return false;
+        uint256 maxTotal = sub.maxTotal;
+        if (maxTotal != 0 && sub.spentTotal + _plans[sub.planId].amount > maxTotal) return false;
+        return true;
     }
 
     /// @notice Amount that would be pulled by the next `charge`, or 0 if the
-    ///         subscription is not currently chargeable.
+    ///         subscription is not currently chargeable (inactive, not due, or
+    ///         the spending cap would be exceeded).
     function dueAmount(uint256 subId) external view returns (uint256) {
         Subscription storage sub = _subs[subId];
         if (!sub.active || block.timestamp < sub.nextChargeTime) return 0;
-        return _plans[sub.planId].amount;
+        uint256 amount = _plans[sub.planId].amount;
+        uint256 maxTotal = sub.maxTotal;
+        if (maxTotal != 0 && sub.spentTotal + amount > maxTotal) return 0;
+        return amount;
+    }
+
+    /// @notice Timestamp of the next due charge for `subId`.
+    function nextCharge(uint256 subId) external view returns (uint256) {
+        return _subs[subId].nextChargeTime;
+    }
+
+    /// @notice Remaining spend allowed under the subscription's lifetime cap.
+    ///         `type(uint256).max` when the subscription is uncapped.
+    function remainingBudget(uint256 subId) external view returns (uint256) {
+        Subscription storage sub = _subs[subId];
+        uint256 maxTotal = sub.maxTotal;
+        if (maxTotal == 0) return type(uint256).max;
+        uint256 spent = sub.spentTotal;
+        return maxTotal > spent ? maxTotal - spent : 0;
     }
 
     /// @notice Split of a charge into (protocol fee, merchant amount) for `subId`.
