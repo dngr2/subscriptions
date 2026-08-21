@@ -1,21 +1,42 @@
 # SubscriptionManager — pitch
 
-**Stripe-style recurring billing, on-chain.** Merchants sell subscriptions
-without holding keys to customer funds, and without running their own billing
-cron. Customers approve once; a decentralized keeper network does the rest.
+**Recurring SaaS billing, on-chain.** Merchants sell subscriptions in ERC20
+without holding keys to customer funds and without running a billing cron.
+Subscribers approve once; anyone can run the keeper that charges due
+subscriptions.
 
-- **For merchants:** create a plan in one call, get paid automatically every
+## The edge
+
+An on-chain subscription is a standing permission to pull funds — the risk is
+being over-charged. This contract removes that risk by construction, not by
+trust:
+
+- **Over-charge-proof.** Each charge advances the clock by exactly one period,
+  so collection is mathematically capped at one `amount` per elapsed period, no
+  matter who calls or how long the sub lay dormant. Never early, never more than
+  owed.
+- **Non-custodial.** The contract holds nothing; every charge is a direct
+  subscriber → merchant + fee transfer. No balance to drain, no admin path to
+  user funds.
+- **Spending cap even under unlimited allowance.** A subscriber can bind a
+  lifetime `maxTotal` the contract enforces regardless of the ERC20 approval —
+  the guarantee `approve(max)` can't give.
+
+## For each side
+
+- **Merchants:** one call to create a plan, then get paid automatically every
   period. No custody, no invoicing, no chasing renewals.
-- **For subscribers:** one `approve` = a card on file you fully control. Cancel
-  anytime; you can never be charged more than the agreed amount per period, and
-  a lapsed balance just skips the charge instead of piling up debt.
-- **For keepers:** `charge` is permissionless, so anyone can run the billing
-  bot — a natural home for keeper/automation networks.
-- **Revenue built in:** a bounded protocol fee (<= 5%) is skimmed on every
-  charge and routed to `feeRecipient`. Recurring volume compounds into recurring
-  protocol income.
+- **Subscribers:** one `approve` is a card on file you fully control — cancel
+  anytime, optional lifetime cap, optional free trial, and a lapsed balance just
+  skips the charge instead of piling up debt.
+- **Keepers:** `charge` (and `chargeBatch`) are permissionless — a natural home
+  for keeper/automation networks.
 
-The safety core — advance by exactly one period per charge — means the
-permissionless design can't be abused to drain a subscriber: the contract
-mathematically caps collection at one `amount` per elapsed `period`, proven by a
-stateful fund-conservation invariant.
+## Revenue
+
+A bounded protocol fee (≤ 5%) is skimmed on every charge and routed to
+`feeRecipient`. Recurring volume compounds into recurring protocol income.
+
+The over-charge bound isn't a claim — it's enforced by a stateful
+fund-conservation invariant and the exact one-period-advance invariant in the
+test suite (39 tests, 3 invariants). Unaudited; review before use.
